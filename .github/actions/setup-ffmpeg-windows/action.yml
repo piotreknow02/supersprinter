@@ -20,18 +20,19 @@ runs:
       env:
         ARCH: ${{ inputs.arch }}
         # Pinned BtbN FFmpeg shared builds (FFmpeg 8.1 series, matching the
-        # libav sonames the Linux packages expect). Immutable autobuild tag.
-        BTBN_TAG: autobuild-2026-11-07-12-47
+        # libav sonames the Linux packages expect). BtbN prunes old autobuild
+        # tags (they 404), so this tag must be bumped as new autobuilds land.
+        BTBN_TAG: autobuild-2026-11-27-12-42
       run: |
         $ErrorActionPreference = "Stop"
         switch ($env:ARCH) {
           "x64" {
-            $asset = "ffmpeg-n8.1.3-34-ga35157abb9-win64-gpl-shared-8.1.zip"
-            $sha256 = "d8817d9a554bf4e924c03cb4fb59a0f42175fe85df5d2eab4a8ce66ce208e909"
+            $asset = "ffmpeg-n8.1.3-41-ga8029b6528-win64-gpl-shared-8.1.zip"
+            $sha256 = "87e091692f509c13b86d90c6a5b93865e1493bd416d43eb9d2d0397ce360bd64"
           }
           "arm64" {
-            $asset = "ffmpeg-n8.1.3-34-ga35157abb9-winarm64-gpl-shared-8.1.zip"
-            $sha256 = "e6654a726f7c43c149bd3c958ac052aba80434e59a79e282b0339fbb83bc087c"
+            $asset = "ffmpeg-n8.1.3-41-ga8029b6528-winarm64-gpl-shared-8.1.zip"
+            $sha256 = "0a784fa1f868d22df6f564e64e367d8e6f62b497b8573e5b7abd7a8c6661c866"
           }
           default { throw "Unsupported FFmpeg arch '$env:ARCH' (expected x64 or arm64)." }
         }
