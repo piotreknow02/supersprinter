@@ -1,10 +1,13 @@
-/// One presentation frame: a word (or a blank pause), the 0-based index of the
-/// pivot (ORP) character, and a duration in ticks (1 tick = 60_000 / wpm ms).
+//! The frame stream: how book text becomes presentation frames and how a
+//! reader walks that stream by byte offset.
+
+/// One presentation frame: a word, the 0-based index of the pivot (ORP)
+/// character, and a duration in ticks (1 tick = `60_000 / wpm` ms).
 /// `word` borrows the source text, so a frame is `Copy` and building one
 /// allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame<'a> {
-    pub word: Option<&'a str>,
+    pub word: &'a str,
     pub pivot: usize,
     pub ticks: u32,
 }
@@ -14,6 +17,13 @@ pub struct Frame<'a> {
 /// (Swift/Reedy): `quick` -> 'i', `brown` -> 'o'. Chosen over Glance's table
 /// (which marks the 2nd letter for all 2-5 char words, i.e. most words) after
 /// user feedback that the marker was "always the second letter".
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "word lengths are far below 2^24, so the f32 product is exact and the ceil fits usize"
+)]
 pub fn pivot_index(len: usize) -> usize {
     ((len as f32 * 0.3).ceil() as usize).min(len.saturating_sub(1))
 }
@@ -36,7 +46,7 @@ fn frame(word: &str) -> Frame<'_> {
     Frame {
         pivot: pivot_index(word.chars().count()),
         ticks: pacing(word),
-        word: Some(word),
+        word,
     }
 }
 
@@ -56,6 +66,9 @@ pub struct FramePos {
 }
 
 /// The first word at or after `from`, as its start offset and slice.
+///
+/// Panics if `from` is out of bounds or not on a char boundary; callers must
+/// only pass offsets produced by [`first_pos`]/[`next_pos`]/[`seek_pos`].
 fn word_from(text: &str, from: usize) -> Option<(usize, &str)> {
     let rest = text[from..].trim_start();
     let word = rest.split_whitespace().next()?;
@@ -64,6 +77,7 @@ fn word_from(text: &str, from: usize) -> Option<(usize, &str)> {
 
 /// Position of the first frame. For empty text the stream is empty and
 /// [`frame_at`] returns `None` at this position.
+#[must_use]
 pub fn first_pos(text: &str) -> FramePos {
     word_from(text, 0).map_or(FramePos { off: 0, idx: 0 }, |(off, _)| FramePos {
         off,
@@ -72,11 +86,13 @@ pub fn first_pos(text: &str) -> FramePos {
 }
 
 /// The frame at `pos`, or `None` if no word remains from that offset.
+#[must_use]
 pub fn frame_at(text: &str, pos: FramePos) -> Option<Frame<'_>> {
     word_from(text, pos.off).map(|(_, word)| frame(word))
 }
 
 /// Position of the frame after `pos`; unchanged at the end of the stream.
+#[must_use]
 pub fn next_pos(text: &str, pos: FramePos) -> FramePos {
     let Some((off, word)) = word_from(text, pos.off) else {
         return pos;
@@ -93,6 +109,7 @@ pub fn next_pos(text: &str, pos: FramePos) -> FramePos {
 /// Position of frame `target`, clamped to the stream. Forward moves scan from
 /// `pos`; a backward move rescans from the start of the text, which is fine
 /// for interactive stepping.
+#[must_use]
 pub fn seek_pos(text: &str, pos: FramePos, target: usize) -> FramePos {
     let mut p = if target < pos.idx {
         first_pos(text)
@@ -156,16 +173,16 @@ mod tests {
         assert_eq!(frames.len(), 9);
         // "quick" -> pivot 'i' (index 2)
         let quick = frames[1];
-        assert_eq!(quick.word, Some("quick"));
+        assert_eq!(quick.word, "quick");
         assert_eq!(quick.pivot, 2);
-        assert_eq!(&quick.word.unwrap()[quick.pivot..quick.pivot + 1], "i");
+        assert_eq!(&quick.word[quick.pivot..=quick.pivot], "i");
         // "brown" -> pivot 'o' (index 2)
         let brown = frames[2];
         assert_eq!(brown.pivot, 2);
-        assert_eq!(&brown.word.unwrap()[brown.pivot..brown.pivot + 1], "o");
+        assert_eq!(&brown.word[brown.pivot..=brown.pivot], "o");
         // "dog." gets sentence-end pacing
         let dog = frames[8];
-        assert_eq!(dog.word, Some("dog."));
+        assert_eq!(dog.word, "dog.");
         assert_eq!(dog.ticks, 4);
         // "The" is a normal word
         assert_eq!(frames[0].ticks, 1);
@@ -174,7 +191,7 @@ mod tests {
     #[test]
     fn frames_normalizes_whitespace() {
         let words: Vec<_> = frames("  a\n\n  b\t\tc  ").map(|f| f.word).collect();
-        assert_eq!(words, vec![Some("a"), Some("b"), Some("c")]);
+        assert_eq!(words, vec!["a", "b", "c"]);
     }
 
     #[test]
@@ -185,7 +202,7 @@ mod tests {
         let mut seen = vec![];
         while let Some(f) = frame_at(text, pos) {
             assert_eq!(seen.len(), pos.idx);
-            seen.push(f.word.unwrap());
+            seen.push(f.word);
             let next = next_pos(text, pos);
             if next.idx == pos.idx {
                 break;
@@ -201,24 +218,24 @@ mod tests {
     fn cursor_seek_forward_backward_and_clamps() {
         let text = "one two three four five";
         let start = first_pos(text);
-        assert_eq!(frame_at(text, start).unwrap().word, Some("one"));
+        assert_eq!(frame_at(text, start).unwrap().word, "one");
 
         let third = seek_pos(text, start, 2);
         assert_eq!(third.idx, 2);
-        assert_eq!(frame_at(text, third).unwrap().word, Some("three"));
+        assert_eq!(frame_at(text, third).unwrap().word, "three");
 
         // Backward rescans from the start and lands on the right frame.
         let back = seek_pos(text, third, 0);
         assert_eq!(back, start);
         assert_eq!(
             frame_at(text, seek_pos(text, third, 1)).unwrap().word,
-            Some("two")
+            "two"
         );
 
         // Clamped past the end: lands on the last frame.
         let last = seek_pos(text, start, 99);
         assert_eq!(last.idx, 4);
-        assert_eq!(frame_at(text, last).unwrap().word, Some("five"));
+        assert_eq!(frame_at(text, last).unwrap().word, "five");
     }
 
     #[test]

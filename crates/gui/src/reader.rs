@@ -48,6 +48,12 @@ pub(crate) struct ReaderView {
 }
 
 impl ReaderView {
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "slider values are small bounded u32/f32 pairs"
+    )]
     pub(crate) fn new(
         window: &mut Window,
         text: String,
@@ -138,8 +144,8 @@ impl ReaderView {
                             None
                         } else {
                             Some(
-                                60_000u64 / v.wpm.max(1) as u64
-                                    * v.frame().map_or(1, |f| f.ticks) as u64,
+                                60_000u64 / u64::from(v.wpm.max(1))
+                                    * u64::from(v.frame().map_or(1, |f| f.ticks)),
                             )
                         }
                     })
@@ -170,8 +176,16 @@ impl ReaderView {
     }
 
     fn step(&mut self, delta: i64, cx: &mut Context<Self>) {
-        let target =
-            (self.pos.idx as i64 + delta).clamp(0, self.total.saturating_sub(1) as i64) as usize;
+        let target = if delta >= 0 {
+            self.pos
+                .idx
+                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
+        } else {
+            self.pos
+                .idx
+                .saturating_sub(usize::try_from(delta.abs()).unwrap_or(usize::MAX))
+        };
+        let target = target.min(self.total.saturating_sub(1));
         self.pos = seek_pos(&self.text, self.pos, target);
         self.restart_task(cx);
         cx.notify();
@@ -179,11 +193,15 @@ impl ReaderView {
 
     /// Commit a new wpm: state + timer + slider sync. Never touches the
     /// number input (that would echo typing back into the box).
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "wpm is clamped to 1..=4000, exact in f32"
+    )]
     fn apply_wpm(&mut self, wpm: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.wpm = wpm.clamp(1, 4000);
         self.restart_task(cx);
         let target = self.wpm.clamp(SLIDER_MIN, SLIDER_MAX) as f32;
-        if self.slider.read(cx).value().start() != target {
+        if self.slider.read(cx).value().start().total_cmp(&target) != std::cmp::Ordering::Equal {
             self.slider
                 .update(cx, |s, cx| s.set_value(target, window, cx));
         }
@@ -216,27 +234,27 @@ impl ReaderView {
         let dir = self
             .source
             .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
         let stem = self
             .source
             .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "book".into());
+            .map_or_else(|| "book".into(), |s| s.to_string_lossy().into_owned());
         let rx = cx.prompt_for_new_path(&dir, Some(&format!("{stem}.mp4")));
         let source = self.source.clone();
         let wpm = self.wpm;
         let theme = self.theme;
         self.export = cx.spawn(async move |this, cx| {
-            let dest = match rx.await.ok().and_then(|r| r.ok()).flatten() {
-                Some(p) => p,
-                None => return,
+            let Some(dest) = rx.await.ok().and_then(Result::ok).flatten() else {
+                return;
             };
             let _ = this.update(cx, |v, cx| {
                 v.exporting = true;
                 v.export_msg = Some("exporting…".into());
                 cx.notify();
             });
+            // Re-read the book from disk instead of cloning `self.text` into
+            // the background task: the export reflects the file as it is now,
+            // not as it was when the reader opened it.
             let result = cx
                 .background_spawn(async move {
                     let result = std::fs::read_to_string(&source)
@@ -278,19 +296,68 @@ impl ReaderView {
             _ => {}
         }
     }
-}
 
-impl Focusable for ReaderView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.root_focus.clone()
+    /// Exact pivot-glyph placement from the shaped layout: the glyph's left
+    /// edge, its advance, and its visual (ink-bounds) center.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "pivot is a small character index"
+    )]
+    fn pivot_placement(
+        ts: &gpui::TextSystem,
+        line: &gpui::ShapedLine,
+        pivot_byte: usize,
+        pivot: usize,
+        pivot_char: Option<char>,
+        font_family: &gpui::Font,
+        font_size: Pixels,
+    ) -> (Pixels, Pixels, Pixels) {
+        let mut pivot_x = None;
+        let mut pivot_adv = None;
+        for run in &line.runs {
+            for (i, g) in run.glyphs.iter().enumerate() {
+                if g.index == pivot_byte {
+                    pivot_x = Some(g.position.x);
+                    pivot_adv = Some(if i + 1 < run.glyphs.len() {
+                        run.glyphs[i + 1].position.x - g.position.x
+                    } else {
+                        line.width - g.position.x
+                    });
+                    break;
+                }
+            }
+            if pivot_x.is_some() {
+                break;
+            }
+        }
+        let (pivot_x, pivot_adv) = if let (Some(x), Some(a)) = (pivot_x, pivot_adv) {
+            (x, a)
+        } else {
+            // Glyph not found (e.g. ligature): fall back to uniform advance math.
+            let cw = ts
+                .ch_advance(ts.resolve_font(font_family), font_size)
+                .unwrap_or(font_size * 0.6);
+            (cw * pivot as f32, cw)
+        };
+        // Advance-box center is not the visual center: glyphs like `c` or `!`
+        // sit off-center inside their advance. Use the glyph's ink bounds so
+        // the arrows align with what the eye sees.
+        let fid = ts.resolve_font(font_family);
+        let pivot_center = pivot_char
+            .and_then(|c| ts.typographic_bounds(fid, font_size, c).ok())
+            .map_or(pivot_x + pivot_adv / 2., |tb| {
+                pivot_x + tb.origin.x + tb.size.width / 2.
+            });
+        (pivot_x, pivot_adv, pivot_center)
     }
-}
 
-impl Render for ReaderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The reader canvas: shapes the word with the pivot glyph centered on
+    /// the viewport midline and paints the ▼/▲ markers at exactly that
+    /// glyph's x — so markers and letters can never drift apart.
+    fn reader_canvas(&self, cx: &App) -> impl IntoElement {
         let theme = self.theme;
         let frame = self.frame();
-        let word: &str = frame.and_then(|f| f.word).unwrap_or("");
+        let word = frame.map_or("", |f| f.word);
         let pivot = frame
             .map_or(0, |f| f.pivot)
             .min(word.chars().count().saturating_sub(1));
@@ -304,141 +371,108 @@ impl Render for ReaderView {
         let (pivot_byte, pivot_len, pivot_char) = word
             .char_indices()
             .nth(pivot)
-            .map(|(i, c)| (i, c.len_utf8(), Some(c)))
-            .unwrap_or((word.len(), 0, None));
-        let before_len = pivot_byte;
+            .map_or((word.len(), 0, None), |(i, c)| (i, c.len_utf8(), Some(c)));
         let after_len = word.len() - pivot_byte - pivot_len;
 
         let fam = ui_font(cx);
-        let reader = {
-            // The word is a slice of the book text; shaping needs an owned
-            // SharedString, so this copies one word's bytes per frame.
-            let word_shape: SharedString = SharedString::new(word);
-            let font_family = fam.clone();
-            canvas(
-                move |bounds, window, _cx| {
-                    if word_shape.is_empty() {
-                        return None;
-                    }
-                    let ts = window.text_system();
-                    let max_w = bounds.size.width * 0.85;
-                    let run = |len: usize, color: gpui::Hsla| TextRun {
-                        len,
-                        font: font(font_family.clone()),
-                        color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shape = |size: Pixels| {
-                        ts.shape_line(
-                            word_shape.clone(),
-                            size,
-                            &[
-                                run(before_len, text_c),
-                                run(pivot_len, pivot_c),
-                                run(after_len, text_c),
-                            ],
-                            None,
-                        )
-                    };
-                    // Scale the font to the viewport: start at ~16% of the
-                    // height, shrink until the shaped word fits 85% of width.
-                    let mut font_size = (bounds.size.height * 0.16).clamp(px(16.), px(140.));
-                    let mut line = shape(font_size);
-                    while line.width > max_w && font_size > px(16.) {
-                        font_size *= 0.92;
-                        line = shape(font_size);
-                    }
-                    let line_height = font_size * 1.25;
-                    // Exact pivot-glyph placement from the shaped layout:
-                    // its left edge and advance (gap to the next glyph). No
-                    // assumption about per-char advance widths.
-                    let mut pivot_x = None;
-                    let mut pivot_adv = None;
-                    for run in line.runs.iter() {
-                        for (i, g) in run.glyphs.iter().enumerate() {
-                            if g.index == pivot_byte {
-                                pivot_x = Some(g.position.x);
-                                pivot_adv = Some(if i + 1 < run.glyphs.len() {
-                                    run.glyphs[i + 1].position.x - g.position.x
-                                } else {
-                                    line.width - g.position.x
-                                });
-                                break;
-                            }
-                        }
-                        if pivot_x.is_some() {
-                            break;
-                        }
-                    }
-                    let (pivot_x, pivot_adv) = match (pivot_x, pivot_adv) {
-                        (Some(x), Some(a)) => (x, a),
-                        _ => {
-                            // Glyph not found (e.g. ligature): fall back to
-                            // uniform advance math.
-                            let cw = ts
-                                .ch_advance(ts.resolve_font(&font(font_family.clone())), font_size)
-                                .unwrap_or(font_size * 0.6);
-                            (cw * pivot as f32, cw)
-                        }
-                    };
-                    // Advance-box center is not the visual center: glyphs
-                    // like `c` or `!` sit off-center inside their advance.
-                    // Use the glyph's ink bounds so the arrows align with
-                    // what the eye sees.
-                    let fid = ts.resolve_font(&font(font_family.clone()));
-                    let pivot_center = pivot_char
-                        .and_then(|c| ts.typographic_bounds(fid, font_size, c).ok())
-                        .map(|tb| pivot_x + tb.origin.x + tb.size.width / 2.)
-                        .unwrap_or(pivot_x + pivot_adv / 2.);
-                    Some((line, pivot_center, pivot_adv, line_height))
-                },
-                move |bounds, calc, window, cx| {
-                    let Some((line, pivot_center, pivot_adv, line_height)) = calc else {
-                        return;
-                    };
-                    // The pivot glyph's center must land exactly on the
-                    // viewport midline; markers paint at that same x.
-                    let mid_x = bounds.origin.x + bounds.size.width / 2.;
-                    let origin_x = mid_x - pivot_center;
-                    let origin_y = bounds.origin.y + (bounds.size.height - line_height) / 2.;
-                    let _ = line.paint(
-                        point(origin_x, origin_y),
-                        line_height,
-                        TextAlign::Left,
+        // The word is a slice of the book text; shaping needs an owned
+        // SharedString, so this copies one word's bytes per frame.
+        let word_shape: SharedString = SharedString::new(word);
+        let font_family = fam.clone();
+        canvas(
+            move |bounds, window, _cx| {
+                if word_shape.is_empty() {
+                    return None;
+                }
+                let ts = window.text_system();
+                let max_w = bounds.size.width * 0.85;
+                let run = |len: usize, color: gpui::Hsla| TextRun {
+                    len,
+                    font: font(font_family.clone()),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shape = |size: Pixels| {
+                    ts.shape_line(
+                        word_shape.clone(),
+                        size,
+                        &[
+                            run(pivot_byte, text_c),
+                            run(pivot_len, pivot_c),
+                            run(after_len, text_c),
+                        ],
                         None,
-                        window,
-                        cx,
-                    );
-                    let pivot_x = origin_x + pivot_center;
+                    )
+                };
+                // Scale the font to the viewport: start at ~16% of the
+                // height, shrink until the shaped word fits 85% of width.
+                let mut font_size = (bounds.size.height * 0.16).clamp(px(16.), px(140.));
+                let mut line = shape(font_size);
+                while line.width > max_w && font_size > px(16.) {
+                    font_size *= 0.92;
+                    line = shape(font_size);
+                }
+                let line_height = font_size * 1.25;
+                let (_, pivot_adv, pivot_center) = Self::pivot_placement(
+                    ts,
+                    &line,
+                    pivot_byte,
+                    pivot,
+                    pivot_char,
+                    &font(font_family.clone()),
+                    font_size,
+                );
+                Some((line, pivot_center, pivot_adv, line_height))
+            },
+            move |bounds, calc, window, cx| {
+                let Some((line, pivot_center, pivot_adv, line_height)) = calc else {
+                    return;
+                };
+                // The pivot glyph's center must land exactly on the
+                // viewport midline; markers paint at that same x.
+                let mid_x = bounds.origin.x + bounds.size.width / 2.;
+                let origin_x = mid_x - pivot_center;
+                let origin_y = bounds.origin.y + (bounds.size.height - line_height) / 2.;
+                let _ = line.paint(
+                    point(origin_x, origin_y),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                let pivot_x = origin_x + pivot_center;
 
-                    let gap = px(6.);
-                    let tw = (pivot_adv * 0.9).max(px(10.));
-                    let th = tw * 0.7;
-                    // ▼ above the word, apex pointing down at the pivot glyph.
-                    let mut pb = PathBuilder::fill();
-                    pb.move_to(point(pivot_x - tw / 2., origin_y - gap - th));
-                    pb.line_to(point(pivot_x + tw / 2., origin_y - gap - th));
-                    pb.line_to(point(pivot_x, origin_y - gap));
-                    pb.close();
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, arrow_c);
-                    }
-                    // ▲ below the word, apex pointing up.
-                    let mut pb = PathBuilder::fill();
-                    pb.move_to(point(pivot_x, origin_y + line_height + gap));
-                    pb.line_to(point(pivot_x - tw / 2., origin_y + line_height + gap + th));
-                    pb.line_to(point(pivot_x + tw / 2., origin_y + line_height + gap + th));
-                    pb.close();
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, arrow_c);
-                    }
-                },
-            )
-            .flex_1()
-        };
+                let gap = px(6.);
+                let tw = (pivot_adv * 0.9).max(px(10.));
+                let th = tw * 0.7;
+                // ▼ above the word, apex pointing down at the pivot glyph.
+                let mut pb = PathBuilder::fill();
+                pb.move_to(point(pivot_x - tw / 2., origin_y - gap - th));
+                pb.line_to(point(pivot_x + tw / 2., origin_y - gap - th));
+                pb.line_to(point(pivot_x, origin_y - gap));
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, arrow_c);
+                }
+                // ▲ below the word, apex pointing up.
+                let mut pb = PathBuilder::fill();
+                pb.move_to(point(pivot_x, origin_y + line_height + gap));
+                pb.line_to(point(pivot_x - tw / 2., origin_y + line_height + gap + th));
+                pb.line_to(point(pivot_x + tw / 2., origin_y + line_height + gap + th));
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, arrow_c);
+                }
+            },
+        )
+        .flex_1()
+    }
 
+    fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         // The guard div is REQUIRED: the root's on_click refocuses the
         // reader, which would steal focus from the box on every click; the
         // click stop below prevents that bubble. Key isolation lives in
@@ -458,7 +492,7 @@ impl Render for ReaderView {
 
         // Controls at the top, directly under the titlebar: playback on the
         // left, speed controls on the right.
-        let controls = div()
+        div()
             .flex_none()
             .flex()
             .flex_row()
@@ -505,13 +539,15 @@ impl Render for ReaderView {
                     div().child(wpm_label).into_any_element(),
                     div().child(progress).into_any_element(),
                 ]),
-            ]);
+            ])
+    }
 
+    fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Collapsible ffmpeg-args row, right-aligned under the controls bar.
         // The guard div is REQUIRED (same reason as wpm-input-guard): typing
         // '-', space or 'q' in the box must not bubble to the reader root's
         // key context (step / pause / close).
-        let settings = div()
+        div()
             .flex_none()
             .flex()
             .flex_row()
@@ -548,18 +584,32 @@ impl Render for ReaderView {
                                 .child(Input::new(&self.ffmpeg_input)),
                         ),
                     ),
-            );
+            )
+    }
 
+    fn status_bar(&self) -> impl IntoElement {
+        let theme = self.theme;
         // Status line pinned to the bottom: export progress and results
         // render here instead of crowding the controls row. The bar is
         // always present so the layout never jumps when a message appears.
-        let status = StatusBar::new()
+        StatusBar::new()
             .flex_none()
             .bg(rgb_bytes(theme.background))
             .border_color(rgb_bytes(theme.arrows))
             .text_color(rgb_bytes(theme.arrows))
-            .left(self.export_msg.clone().unwrap_or_else(|| "Ready".into()));
+            .left(self.export_msg.clone().unwrap_or_else(|| "Ready".into()))
+    }
+}
 
+impl Focusable for ReaderView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.root_focus.clone()
+    }
+}
+
+impl Render for ReaderView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let mut root = div()
             .id("root")
             .key_context("reader")
@@ -578,10 +628,10 @@ impl Render for ReaderView {
         root = root.child(app_title_bar(theme, title, close_window));
 
         root.children([
-            controls.into_any_element(),
-            settings.into_any_element(),
-            reader.into_any_element(),
-            status.into_any_element(),
+            self.controls(cx).into_any_element(),
+            self.settings(cx).into_any_element(),
+            self.reader_canvas(cx).into_any_element(),
+            self.status_bar().into_any_element(),
         ])
     }
 }

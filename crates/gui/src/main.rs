@@ -78,9 +78,9 @@ fn main() {
             cx.set_global(UiFont(fam.clone()));
             // Map the app's TOML theme onto the gpui-kit theme so the
             // components (titlebar, slider, buttons, input) match the reader.
-            let lum = (0.2126 * theme.background[0] as f32
-                + 0.7152 * theme.background[1] as f32
-                + 0.0722 * theme.background[2] as f32)
+            let lum = (0.2126 * f32::from(theme.background[0])
+                + 0.7152 * f32::from(theme.background[1])
+                + 0.0722 * f32::from(theme.background[2]))
                 / 255.0;
             KitTheme::update(cx, |t| {
                 t.mode = if lum < 0.5 {
@@ -94,31 +94,28 @@ fn main() {
                 t.colors.border = rgb_bytes(theme.arrows).into();
                 t.font_family = fam.clone();
             });
-            match direct {
-                Some((path, text)) => {
-                    if frames(&text).next().is_none() {
-                        eprintln!("error: no words found in {}", path.display());
-                        std::process::exit(1);
-                    }
-                    let title = reader_title(&path);
-                    let opts = win_options(title.clone(), 900., 500., cx);
-                    gpui_kit::open_window(opts, cx, move |window, cx| {
-                        let view =
-                            cx.new(|cx| ReaderView::new(window, text, path, theme, wpm, title, cx));
-                        view.focus_handle(cx).focus(window, cx);
-                        view
-                    })
-                    .expect("failed to open window");
+            if let Some((path, text)) = direct {
+                if frames(&text).next().is_none() {
+                    eprintln!("error: no words found in {}", path.display());
+                    std::process::exit(1);
                 }
-                None => {
-                    let opts = win_options("Supersprinter".into(), 560., 360., cx);
-                    gpui_kit::open_window(opts, cx, move |window, cx| {
-                        let view = cx.new(|cx| LauncherView::new(theme, wpm, cx));
-                        view.focus_handle(cx).focus(window, cx);
-                        view
-                    })
-                    .expect("failed to open window");
-                }
+                let title = reader_title(&path);
+                let opts = win_options(title.clone(), 900., 500., cx);
+                gpui_kit::open_window(opts, cx, move |window, cx| {
+                    let view =
+                        cx.new(|cx| ReaderView::new(window, text, path, theme, wpm, title, cx));
+                    view.focus_handle(cx).focus(window, cx);
+                    view
+                })
+                .expect("failed to open window");
+            } else {
+                let opts = win_options("Supersprinter".into(), 560., 360., cx);
+                gpui_kit::open_window(opts, cx, move |window, cx| {
+                    let view = cx.new(|cx| LauncherView::new(theme, wpm, cx));
+                    view.focus_handle(cx).focus(window, cx);
+                    view
+                })
+                .expect("failed to open window");
             }
         });
 }

@@ -1,3 +1,6 @@
+//! supersprinter's domain model: book text, the RSVP frame stream, themes,
+//! and font resolution, shared by the CLI and GUI binaries.
+
 pub mod book;
 pub mod font;
 pub mod frame;

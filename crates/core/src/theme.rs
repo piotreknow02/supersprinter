@@ -1,6 +1,9 @@
+//! Theme loading: TOML themes with a compile-time embedded default.
+
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use anyhow::Context as _;
 use serde::Deserialize;
 
 /// TOML source of the built-in default theme, embedded at compile time from
@@ -40,7 +43,11 @@ struct ThemeFile<'a> {
 }
 
 /// Parse `#rrggbb` (case-insensitive) into RGB bytes.
-pub fn parse_hex(s: &str) -> anyhow::Result<Rgb> {
+///
+/// # Errors
+///
+/// Returns an error if `s` is not a six-digit hex color.
+pub fn from_hex(s: &str) -> anyhow::Result<Rgb> {
     let hex = s.strip_prefix('#').unwrap_or(s);
     anyhow::ensure!(
         hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()),
@@ -69,12 +76,11 @@ fn candidate_paths() -> [Option<PathBuf>; 3] {
 
 /// Parse theme TOML. `source` names the origin in error messages.
 fn parse_theme(raw: &str, source: &str) -> anyhow::Result<Theme> {
-    let file: ThemeFile =
-        toml::from_str(raw).map_err(|e| anyhow::anyhow!("invalid theme {source}: {e}"))?;
-    let parse = |s: &str| parse_hex(s).map_err(|e| anyhow::anyhow!("invalid theme {source}: {e}"));
+    let file: ThemeFile = toml::from_str(raw).with_context(|| format!("invalid theme {source}"))?;
+    let parse = |s: &str| from_hex(s).with_context(|| format!("invalid theme {source}"));
     let pivot = match &file.pivot {
         Some(p) => parse(p)?,
-        None => parse_hex(file.text).map_err(|e| anyhow::anyhow!("invalid theme {source}: {e}"))?,
+        None => from_hex(file.text).with_context(|| format!("invalid theme {source}"))?,
     };
     let font = match file.font {
         Some(f) => {
@@ -107,13 +113,17 @@ static THEME: OnceLock<Theme> = OnceLock::new();
 /// The theme is immutable once loaded, so it is stored for the lifetime of
 /// the process and every caller shares one `&'static` reference. Repeated
 /// calls return the same reference without re-reading files.
+///
+/// # Errors
+///
+/// Returns an error if a theme file exists but cannot be read or parsed.
 pub fn load_theme() -> anyhow::Result<&'static Theme> {
-    if let Some(theme) = THEME.get() {
-        return Ok(theme);
+    if THEME.get().is_none() {
+        let _ = THEME.set(discover_theme()?); // concurrent first call: keep the winner
     }
-    let theme = discover_theme()?;
-    let _ = THEME.set(theme); // concurrent first call: keep the winner
-    Ok(THEME.get().unwrap())
+    THEME
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("theme failed to initialize"))
 }
 
 fn discover_theme() -> anyhow::Result<Theme> {
@@ -122,7 +132,7 @@ fn discover_theme() -> anyhow::Result<Theme> {
             continue;
         }
         let raw = std::fs::read_to_string(&path)
-            .map_err(|e| anyhow::anyhow!("failed to read theme {}: {e}", path.display()))?;
+            .with_context(|| format!("failed to read theme {}", path.display()))?;
         return parse_theme(&raw, &path.display().to_string());
     }
     parse_theme(DEFAULT_TOML, "built-in default theme")
@@ -134,11 +144,11 @@ mod tests {
 
     #[test]
     fn hex_parse() {
-        assert_eq!(parse_hex("#1A2b3C").unwrap(), [0x1a, 0x2b, 0x3c]);
-        assert_eq!(parse_hex("00ff00").unwrap(), [0x00, 0xff, 0x00]);
-        assert!(parse_hex("#12345").is_err());
-        assert!(parse_hex("#gggggg").is_err());
-        assert!(parse_hex("").is_err());
+        assert_eq!(from_hex("#1A2b3C").unwrap(), [0x1a, 0x2b, 0x3c]);
+        assert_eq!(from_hex("00ff00").unwrap(), [0x00, 0xff, 0x00]);
+        assert!(from_hex("#12345").is_err());
+        assert!(from_hex("#gggggg").is_err());
+        assert!(from_hex("").is_err());
     }
 
     const GOOD: &str = r##"
@@ -151,7 +161,7 @@ font = "JetBrains Mono"
     #[test]
     fn toml_roundtrip_and_missing_key() {
         let f: ThemeFile = toml::from_str(GOOD).unwrap();
-        assert_eq!(parse_hex(f.background).unwrap(), [0x10, 0x10, 0x14]);
+        assert_eq!(from_hex(f.background).unwrap(), [0x10, 0x10, 0x14]);
         assert_eq!(f.font, Some("JetBrains Mono"));
 
         let missing = r##"

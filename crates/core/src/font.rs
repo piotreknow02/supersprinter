@@ -1,3 +1,5 @@
+//! Theme-font resolution against the system font database.
+
 use anyhow::{Context as _, Result};
 
 use crate::{DEFAULT_FONT, Theme};
@@ -28,10 +30,27 @@ pub struct ResolvedFont {
     pub fell_back: bool,
 }
 
+// `Source` serializes the whole font, so don't derive `Debug`: log only the
+// small fields instead of dumping megabytes of binary.
+impl std::fmt::Debug for ResolvedFont {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedFont")
+            .field("family", &self.family)
+            .field("index", &self.index)
+            .field("fell_back", &self.fell_back)
+            .finish()
+    }
+}
+
 /// Resolve the theme font against the system fonts via fontdb (on Linux this
 /// consults fontconfig and also covers `~/.fonts`). The generic `monospace`
 /// alias maps to fontdb's `Family::Monospace`; if that or the named theme
 /// font is not installed, `MONO_FALLBACKS` are tried in order.
+///
+/// # Errors
+///
+/// Returns an error if neither the theme font nor any monospace fallback
+/// resolves to an installed face.
 pub fn resolve_font(theme: &Theme) -> Result<ResolvedFont> {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
@@ -61,11 +80,7 @@ fn query(db: &fontdb::Database, families: &[fontdb::Family<'_>]) -> Option<Resol
         ..Default::default()
     })?;
     let face = db.face(id)?;
-    let family = face
-        .families
-        .first()
-        .map(|(n, _)| n.clone())
-        .unwrap_or_default();
+    let family = face.families.first().map_or_default(|(n, _)| n.clone());
     Some(ResolvedFont {
         family,
         source: face.source.clone(),

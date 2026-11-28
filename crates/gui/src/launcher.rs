@@ -33,6 +33,12 @@ pub(crate) struct LauncherView {
 }
 
 impl LauncherView {
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "slider values are small bounded u32/f32 pairs"
+    )]
     pub(crate) fn new(theme: &'static Theme, wpm: u32, cx: &mut Context<Self>) -> Self {
         let slider = cx.new(|_| {
             SliderState::new()
@@ -42,7 +48,7 @@ impl LauncherView {
                 .default_value(wpm.max(1).clamp(SLIDER_MIN, SLIDER_MAX) as f32)
         });
         let wpm = wpm.max(1);
-        let _slider_sub = cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
+        let slider_sub = cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
             if let SliderEvent::Change(v) = ev {
                 this.set_wpm(v.start() as u32, cx);
             }
@@ -55,7 +61,7 @@ impl LauncherView {
             focus: cx.focus_handle(),
             picker: Task::ready(()),
             slider,
-            _slider_sub,
+            _slider_sub: slider_sub,
         }
     }
 
@@ -72,7 +78,7 @@ impl LauncherView {
             prompt: Some("Choose a book (.txt)".into()),
         });
         self.picker = cx.spawn(async move |this, cx| {
-            let paths = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let paths = rx.await.ok().and_then(Result::ok).flatten();
             let Some(path) = paths.and_then(|mut ps| ps.pop()) else {
                 return;
             };

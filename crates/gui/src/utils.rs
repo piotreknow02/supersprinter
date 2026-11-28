@@ -15,9 +15,9 @@ pub(crate) const FONT: &str = core::DEFAULT_FONT;
 pub(crate) fn rgb_bytes(c: core::Rgb) -> gpui::Rgba {
     let [r, g, b] = c;
     gpui::Rgba {
-        r: (r as f32) / 255.0,
-        g: (g as f32) / 255.0,
-        b: (b as f32) / 255.0,
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
         a: 1.0,
     }
 }
@@ -33,8 +33,7 @@ impl Global for UiFont {}
 
 pub(crate) fn ui_font(cx: &App) -> SharedString {
     cx.try_global::<UiFont>()
-        .map(|m| m.0.clone())
-        .unwrap_or_else(|| SharedString::new_static(FONT))
+        .map_or_else(|| SharedString::new_static(FONT), |m| m.0.clone())
 }
 
 /// Close `window`, quitting the app if it is the last window.
@@ -71,7 +70,7 @@ pub(crate) fn win_options(title: SharedString, w: f32, h: f32, cx: &mut App) -> 
 }
 
 /// gpui-kit titlebar themed to the app: title text only; minimize /
-/// maximize / close come from TitleBar itself.
+/// maximize / close come from `TitleBar` itself.
 pub(crate) fn app_title_bar(
     theme: &Theme,
     title: SharedString,
@@ -91,9 +90,9 @@ pub(crate) fn app_title_bar(
 
 /// Window title for a reader opened on `path`: "Supersprinter — <file name>".
 pub(crate) fn reader_title(path: &std::path::Path) -> SharedString {
-    let stem = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
+    let stem = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    );
     format!("Supersprinter — {stem}").into()
 }

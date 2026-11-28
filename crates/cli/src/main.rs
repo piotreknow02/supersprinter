@@ -44,7 +44,7 @@ enum Command {
         #[arg(default_value = "300")]
         wpm: u32,
 
-        /// Extra ffmpeg options, e.g. "-preset slow -crf 18" or "-c:v h264_nvenc"
+        /// Extra ffmpeg options, e.g. `"-preset slow -crf 18"` or `"-c:v h264_nvenc"`
         #[arg(
             short = 'f',
             long = "ffmpeg-args",
@@ -93,17 +93,18 @@ fn draw(
         ])
         .split(area);
 
-    let word: &str = frame.word.unwrap_or("");
+    let word = frame.word;
     let pivot = frame.pivot;
+    let pivot_w = u16::try_from(pivot).unwrap_or(u16::MAX);
 
     // Pad so the pivot glyph lands on center_col; words too wide start at 0.
-    let pad = center_col.saturating_sub(pivot as u16);
+    let pad = center_col.saturating_sub(pivot_w);
 
     let marker = |ch: char| {
         let col = if word.is_empty() {
             center_col
         } else {
-            pad + pivot as u16
+            pad + pivot_w
         };
         Line::from(vec![
             " ".repeat(col as usize).into(),
@@ -118,8 +119,7 @@ fn draw(
         let (pb, pl) = word
             .char_indices()
             .nth(pivot)
-            .map(|(i, c)| (i, c.len_utf8()))
-            .unwrap_or((word.len(), 0));
+            .map_or((word.len(), 0), |(i, c)| (i, c.len_utf8()));
         let text = Style::default().fg(to_color(theme.text));
         let pivot_style = Style::default()
             .fg(to_color(theme.pivot))
@@ -172,7 +172,7 @@ fn read_terminal(path: &Path, mut wpm: u32, theme: &Theme) -> Result<()> {
 
         let tick_ms = 60_000 / wpm.max(1) * frame.ticks;
         let timeout = if playing {
-            Some(Duration::from_millis(tick_ms as u64))
+            Some(Duration::from_millis(u64::from(tick_ms)))
         } else {
             None
         };
@@ -190,11 +190,10 @@ fn read_terminal(path: &Path, mut wpm: u32, theme: &Theme) -> Result<()> {
                             quit = true;
                         }
                     }
-                    KeyCode::Char('+') | KeyCode::Char('=') => wpm = (wpm + 25).min(1200),
+                    KeyCode::Char('+' | '=') => wpm = wpm.saturating_add(25).min(1200),
                     KeyCode::Char('-') => wpm = wpm.saturating_sub(25).max(20),
                     _ => {}
                 },
-                Event::Resize(_, _) => {}
                 _ => {}
             }
         } else if playing {
